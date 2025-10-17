@@ -7,6 +7,14 @@
 (define-constant err-still-locked (err u105))
 (define-constant err-no-yield-available (err u106))
 
+(define-constant err-milestone-not-reached (err u107))
+(define-constant err-milestone-already-claimed (err u108))
+(define-constant err-insufficient-reward-pool (err u109))
+(define-constant err-invalid-milestone (err u110))
+
+(define-data-var reward-pool-balance uint u0)
+(define-data-var base-reward-percentage uint u200)
+
 (define-data-var next-bucket-id uint u1)
 (define-data-var total-yield-pool uint u0)
 (define-data-var yield-rate uint u500)
@@ -231,4 +239,93 @@
 
 (define-read-only (get-bucket-yield (bucket-id uint))
   (calculate-yield bucket-id)
+)
+
+
+(define-map bucket-milestones
+  { bucket-id: uint, milestone-level: uint }
+  { 
+    threshold-amount: uint,
+    reward-multiplier: uint,
+    is-claimed: bool,
+    claimed-at-block: uint
+  }
+)
+
+(define-map milestone-progress
+  { bucket-id: uint }
+  { highest-reached: uint, total-rewards-earned: uint }
+)
+
+(define-public (fund-reward-pool (amount uint))
+  (begin
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set reward-pool-balance (+ (var-get reward-pool-balance) amount))
+    (ok (var-get reward-pool-balance))
+  )
+)
+
+(define-public (set-bucket-milestone (bucket-id uint) (level uint) (threshold uint) (multiplier uint))
+  (let ((bucket (unwrap! (map-get? savings-buckets { bucket-id: bucket-id }) err-bucket-not-found)))
+    (asserts! (is-eq (get owner bucket) tx-sender) err-owner-only)
+    (asserts! (> threshold u0) err-invalid-milestone)
+    (asserts! (> multiplier u0) err-invalid-milestone)
+    (ok (map-set bucket-milestones
+      { bucket-id: bucket-id, milestone-level: level }
+      { 
+        threshold-amount: threshold,
+        reward-multiplier: multiplier,
+        is-claimed: false,
+        claimed-at-block: u0
+      }
+    ))
+  )
+)
+
+(define-public (check-and-claim-milestone (bucket-id uint) (level uint))
+  (let (
+    (bucket (unwrap! (map-get? savings-buckets { bucket-id: bucket-id }) err-bucket-not-found))
+    (milestone (unwrap! (map-get? bucket-milestones { bucket-id: bucket-id, milestone-level: level }) err-milestone-not-reached))
+    (current-balance (get balance bucket))
+  )
+    (asserts! (is-eq (get owner bucket) tx-sender) err-owner-only)
+    (asserts! (>= current-balance (get threshold-amount milestone)) err-milestone-not-reached)
+    (asserts! (not (get is-claimed milestone)) err-milestone-already-claimed)
+    
+    (let ((reward-amount (/ (* current-balance (var-get base-reward-percentage) (get reward-multiplier milestone)) u100000)))
+      (asserts! (<= reward-amount (var-get reward-pool-balance)) err-insufficient-reward-pool)
+      
+      (try! (as-contract (stx-transfer? reward-amount tx-sender (get owner bucket))))
+      (var-set reward-pool-balance (- (var-get reward-pool-balance) reward-amount))
+      
+      (map-set bucket-milestones
+        { bucket-id: bucket-id, milestone-level: level }
+        (merge milestone { is-claimed: true, claimed-at-block: stacks-block-height })
+      )
+      
+      (let ((progress (default-to { highest-reached: u0, total-rewards-earned: u0 } 
+                                   (map-get? milestone-progress { bucket-id: bucket-id }))))
+        (map-set milestone-progress
+          { bucket-id: bucket-id }
+          { 
+            highest-reached: (if (> level (get highest-reached progress)) level (get highest-reached progress)),
+            total-rewards-earned: (+ (get total-rewards-earned progress) reward-amount)
+          }
+        )
+      )
+      (ok reward-amount)
+    )
+  )
+)
+
+(define-read-only (get-milestone-details (bucket-id uint) (level uint))
+  (map-get? bucket-milestones { bucket-id: bucket-id, milestone-level: level })
+)
+
+(define-read-only (get-milestone-progress (bucket-id uint))
+  (map-get? milestone-progress { bucket-id: bucket-id })
+)
+
+(define-read-only (get-reward-pool-balance)
+  (ok (var-get reward-pool-balance))
 )
