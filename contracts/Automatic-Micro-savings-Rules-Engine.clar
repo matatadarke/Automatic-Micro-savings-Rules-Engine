@@ -12,6 +12,11 @@
 (define-constant err-insufficient-reward-pool (err u109))
 (define-constant err-invalid-milestone (err u110))
 
+(define-constant err-transfers-disabled (err u111))
+(define-constant err-transfer-cooldown (err u112))
+(define-constant err-same-bucket-transfer (err u113))
+(define-constant err-invalid-transfer-amount (err u114))
+
 (define-data-var reward-pool-balance uint u0)
 (define-data-var base-reward-percentage uint u200)
 
@@ -328,4 +333,99 @@
 
 (define-read-only (get-reward-pool-balance)
   (ok (var-get reward-pool-balance))
+)
+
+
+(define-map transfer-settings
+  { user: principal }
+  {
+    enabled: bool,
+    max-transfer-amount: uint,
+    cooldown-blocks: uint,
+    last-transfer-block: uint
+  }
+)
+
+(define-map transfer-history
+  { user: principal, transfer-id: uint }
+  {
+    from-bucket: uint,
+    to-bucket: uint,
+    to-user: principal,
+    amount: uint,
+    block-height: uint,
+    transfer-type: (string-ascii 10)
+  }
+)
+
+(define-map user-transfer-count
+  { user: principal }
+  { count: uint }
+)
+
+(define-public (enable-transfers (max-amount uint) (cooldown uint))
+  (ok (map-set transfer-settings
+    { user: tx-sender }
+    {
+      enabled: true,
+      max-transfer-amount: max-amount,
+      cooldown-blocks: cooldown,
+      last-transfer-block: u0
+    }
+  ))
+)
+
+(define-public (transfer-between-buckets (from-bucket-id uint) (to-bucket-id uint) (amount uint))
+  (let (
+    (from-bucket (unwrap! (map-get? savings-buckets { bucket-id: from-bucket-id }) err-bucket-not-found))
+    (to-bucket (unwrap! (map-get? savings-buckets { bucket-id: to-bucket-id }) err-bucket-not-found))
+    (settings (unwrap! (map-get? transfer-settings { user: tx-sender }) err-transfers-disabled))
+  )
+    (asserts! (is-eq (get owner from-bucket) tx-sender) err-owner-only)
+    (asserts! (is-eq (get owner to-bucket) tx-sender) err-owner-only)
+    (asserts! (not (is-eq from-bucket-id to-bucket-id)) err-same-bucket-transfer)
+    (asserts! (get enabled settings) err-transfers-disabled)
+    (asserts! (<= amount (get max-transfer-amount settings)) err-invalid-transfer-amount)
+    (asserts! (<= amount (get balance from-bucket)) err-insufficient-balance)
+    (asserts! (>= stacks-block-height (+ (get last-transfer-block settings) (get cooldown-blocks settings))) err-transfer-cooldown)
+    (asserts! (is-eq (get locked-until from-bucket) u0) err-still-locked)
+    
+    (map-set savings-buckets { bucket-id: from-bucket-id }
+      (merge from-bucket { balance: (- (get balance from-bucket) amount) }))
+    (map-set savings-buckets { bucket-id: to-bucket-id }
+      (merge to-bucket { balance: (+ (get balance to-bucket) amount) }))
+    (map-set transfer-settings { user: tx-sender }
+      (merge settings { last-transfer-block: stacks-block-height }))
+    
+    (let ((transfer-count (default-to u0 (get count (map-get? user-transfer-count { user: tx-sender })))))
+      (map-set transfer-history
+        { user: tx-sender, transfer-id: transfer-count }
+        { from-bucket: from-bucket-id, to-bucket: to-bucket-id, to-user: tx-sender, 
+          amount: amount, block-height: stacks-block-height, transfer-type: "internal" })
+      (map-set user-transfer-count { user: tx-sender } { count: (+ transfer-count u1) })
+    )
+    (ok amount)
+  )
+)
+
+(define-public (gift-to-bucket (recipient principal) (to-bucket-id uint) (amount uint))
+  (let (
+    (to-bucket (unwrap! (map-get? savings-buckets { bucket-id: to-bucket-id }) err-bucket-not-found))
+  )
+    (asserts! (is-eq (get owner to-bucket) recipient) err-owner-only)
+    (asserts! (> amount u0) err-invalid-transfer-amount)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (map-set savings-buckets { bucket-id: to-bucket-id }
+      (merge to-bucket { balance: (+ (get balance to-bucket) amount) }))
+    (ok amount)
+  )
+)
+
+(define-read-only (get-transfer-settings (user principal))
+  (map-get? transfer-settings { user: user })
+)
+
+(define-read-only (get-transfer-history (user principal) (transfer-id uint))
+  (map-get? transfer-history { user: user, transfer-id: transfer-id })
 )
